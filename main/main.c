@@ -26,7 +26,10 @@
 #define HID_CONSUMER_VOLUME_UP 233
 #define HID_CONSUMER_VOLUME_DOWN 234
 #define HID_CONSUMER_MUTE 226
+#define HID_CONSUMER_NEXT_TRACK 181
+#define HID_CONSUMER_PREV_TRACK 182
 #define SETTINGS_COUNT 5
+#define MULTI_CLICK_MS 400
 
 static const char *TAG = "volume_ble";
 static const uint8_t contrast_values[] = {32, 80, 160, 255};
@@ -59,10 +62,9 @@ void ble_hid_task_start_up(void) {}
 
 static const uint8_t consumer_report_map[] = {
     0x05,0x0c, 0x09,0x01, 0xa1,0x01, 0x85,HID_REPORT_ID_CONSUMER,
-    0x09,0xe9, 0x09,0xea, 0x15,0x00, 0x25,0x01,
-    0x75,0x01, 0x95,0x02, 0x81,0x02,
-    0x09,0xe2, 0x75,0x01, 0x95,0x01, 0x81,0x02,
-    0x75,0x05, 0x95,0x01, 0x81,0x03, 0xc0,
+    0x09,0xe9, 0x09,0xea, 0x09,0xe2, 0x09,0xb5, 0x09,0xb6,
+    0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x05, 0x81,0x02,
+    0x75,0x03, 0x95,0x01, 0x81,0x03, 0xc0,
 };
 
 static esp_hid_raw_report_map_t report_maps[] = {{
@@ -110,7 +112,9 @@ static void send_consumer(uint16_t usage, int repeats)
     if (!connected || !hid_device) return;
     uint8_t report = usage == HID_CONSUMER_VOLUME_UP ? 0x01 :
                      usage == HID_CONSUMER_VOLUME_DOWN ? 0x02 :
-                     usage == HID_CONSUMER_MUTE ? 0x04 : 0;
+                     usage == HID_CONSUMER_MUTE ? 0x04 :
+                     usage == HID_CONSUMER_NEXT_TRACK ? 0x08 :
+                     usage == HID_CONSUMER_PREV_TRACK ? 0x10 : 0;
     for (int i = 0; report && i < repeats; ++i) {
         esp_hidd_dev_input_set(hid_device, 0, HID_REPORT_ID_CONSUMER, &report, 1);
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -203,6 +207,8 @@ static void encoder_task(void *unused)
     int sampled_key = stable_key;
     TickType_t key_changed = xTaskGetTickCount();
     TickType_t key_down = 0;
+    TickType_t last_click = 0;
+    int click_count = 0;
 
     while (true) {
         int current = (gpio_get_level(ENCODER_A) << 1) | gpio_get_level(ENCODER_B);
@@ -226,6 +232,7 @@ static void encoder_task(void *unused)
                 TickType_t held = xTaskGetTickCount() - key_down;
                 last_activity = xTaskGetTickCount();
                 if (held >= pdMS_TO_TICKS(1500)) {
+                    click_count = 0;
                     xSemaphoreTake(state_lock, portMAX_DELAY);
                     settings_page = !settings_page;
                     xSemaphoreGive(state_lock);
@@ -235,12 +242,24 @@ static void encoder_task(void *unused)
                     settings_press();
                     xSemaphoreGive(state_lock);
                 } else {
-                    xSemaphoreTake(state_lock, portMAX_DELAY);
-                    muted = !muted;
-                    xSemaphoreGive(state_lock);
-                    send_consumer(HID_CONSUMER_MUTE, 1);
+                    click_count++;
+                    last_click = xTaskGetTickCount();
                 }
             }
+        }
+        if (click_count > 0 &&
+            xTaskGetTickCount() - last_click >= pdMS_TO_TICKS(MULTI_CLICK_MS)) {
+            if (click_count == 1) {
+                xSemaphoreTake(state_lock, portMAX_DELAY);
+                muted = !muted;
+                xSemaphoreGive(state_lock);
+                send_consumer(HID_CONSUMER_MUTE, 1);
+            } else if (click_count == 2) {
+                send_consumer(HID_CONSUMER_NEXT_TRACK, 1);
+            } else {
+                send_consumer(HID_CONSUMER_PREV_TRACK, 1);
+            }
+            click_count = 0;
         }
         vTaskDelay(1);
     }
