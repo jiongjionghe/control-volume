@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "driver/gpio.h"
 #include "esp_bt.h"
@@ -14,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "ssd1306.h"
 
@@ -24,16 +26,35 @@
 #define HID_CONSUMER_VOLUME_UP 233
 #define HID_CONSUMER_VOLUME_DOWN 234
 #define HID_CONSUMER_MUTE 226
+#define SETTINGS_COUNT 5
 
 static const char *TAG = "volume_ble";
-static esp_hidd_dev_t *hid_device;
-static volatile bool connected;
-static SemaphoreHandle_t state_lock;
-static int volume_step = 8;
-static bool muted;
-static bool pairing_reset_notice;
+static const uint8_t contrast_values[] = {32, 80, 160, 255};
+static const uint16_t sleep_seconds[] = {0, 15, 30, 60, 120};
 
-// The shared Espressif GAP helper invokes this optional demo hook after pairing.
+typedef struct {
+    uint8_t brightness;
+    uint8_t sleep_option;
+    bool reverse_direction;
+    uint8_t volume_step;
+} device_settings_t;
+
+static esp_hidd_dev_t *hid_device;
+static SemaphoreHandle_t state_lock;
+static volatile bool connected;
+static bool pairing_reset_notice;
+static bool settings_page;
+static int settings_item;
+static int volume_level = 8;
+static bool muted;
+static TickType_t last_activity;
+static device_settings_t settings = {
+    .brightness = 3,
+    .sleep_option = 2,
+    .reverse_direction = true,
+    .volume_step = 1,
+};
+
 void ble_hid_task_start_up(void) {}
 
 static const uint8_t consumer_report_map[] = {
@@ -60,18 +81,43 @@ static esp_hid_device_config_t hid_config = {
     .report_maps_len = 1,
 };
 
-static void send_consumer(uint16_t usage)
+static void load_settings(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("volume", NVS_READONLY, &nvs) != ESP_OK) return;
+    uint8_t value;
+    if (nvs_get_u8(nvs, "bright", &value) == ESP_OK && value < 4) settings.brightness = value;
+    if (nvs_get_u8(nvs, "sleep", &value) == ESP_OK && value < 5) settings.sleep_option = value;
+    if (nvs_get_u8(nvs, "reverse", &value) == ESP_OK) settings.reverse_direction = value != 0;
+    if (nvs_get_u8(nvs, "step", &value) == ESP_OK && value >= 1 && value <= 4) settings.volume_step = value;
+    nvs_close(nvs);
+}
+
+static void save_settings(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("volume", NVS_READWRITE, &nvs) != ESP_OK) return;
+    nvs_set_u8(nvs, "bright", settings.brightness);
+    nvs_set_u8(nvs, "sleep", settings.sleep_option);
+    nvs_set_u8(nvs, "reverse", settings.reverse_direction);
+    nvs_set_u8(nvs, "step", settings.volume_step);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void send_consumer(uint16_t usage, int repeats)
 {
     if (!connected || !hid_device) return;
-    uint8_t report = 0;
-    if (usage == HID_CONSUMER_VOLUME_UP) report = 0x01;
-    else if (usage == HID_CONSUMER_VOLUME_DOWN) report = 0x02;
-    else if (usage == HID_CONSUMER_MUTE) report = 0x04;
-    if (!report) return;
-    esp_hidd_dev_input_set(hid_device, 0, HID_REPORT_ID_CONSUMER, &report, 1);
-    vTaskDelay(pdMS_TO_TICKS(20));
-    report = 0;
-    esp_hidd_dev_input_set(hid_device, 0, HID_REPORT_ID_CONSUMER, &report, 1);
+    uint8_t report = usage == HID_CONSUMER_VOLUME_UP ? 0x01 :
+                     usage == HID_CONSUMER_VOLUME_DOWN ? 0x02 :
+                     usage == HID_CONSUMER_MUTE ? 0x04 : 0;
+    for (int i = 0; report && i < repeats; ++i) {
+        esp_hidd_dev_input_set(hid_device, 0, HID_REPORT_ID_CONSUMER, &report, 1);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        uint8_t release = 0;
+        esp_hidd_dev_input_set(hid_device, 0, HID_REPORT_ID_CONSUMER, &release, 1);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 static void clear_bonds(void)
@@ -81,12 +127,12 @@ static void clear_bonds(void)
         esp_ble_bond_dev_t *devices = calloc((size_t)count, sizeof(*devices));
         if (devices) {
             int actual = count;
-            if (esp_ble_get_bond_device_list(&actual, devices) == ESP_OK) {
+            if (esp_ble_get_bond_device_list(&actual, devices) == ESP_OK)
                 for (int i = 0; i < actual; ++i) esp_ble_remove_bond_device(devices[i].bd_addr);
-            }
             free(devices);
         }
     }
+    connected = false;
     pairing_reset_notice = true;
     esp_hid_ble_gap_adv_start();
 }
@@ -103,7 +149,7 @@ static void hid_event_callback(void *args, esp_event_base_t base, int32_t id, vo
         case ESP_HIDD_CONNECT_EVENT:
             connected = event->connect.status == ESP_OK;
             pairing_reset_notice = false;
-            ESP_LOGI(TAG, "Mac connected: %d", connected);
+            ESP_LOGI(TAG, "Host connected: %d", connected);
             break;
         case ESP_HIDD_DISCONNECT_EVENT:
             connected = false;
@@ -113,6 +159,38 @@ static void hid_event_callback(void *args, esp_event_base_t base, int32_t id, vo
         default:
             break;
     }
+}
+
+static void settings_press(void)
+{
+    switch (settings_item) {
+        case 0: settings.brightness = (settings.brightness + 1) % 4; break;
+        case 1: settings.sleep_option = (settings.sleep_option + 1) % 5; break;
+        case 2: settings.reverse_direction = !settings.reverse_direction; break;
+        case 3: settings.volume_step = settings.volume_step % 4 + 1; break;
+        case 4: clear_bonds(); break;
+        default: break;
+    }
+    save_settings();
+}
+
+static void encoder_detent(int direction)
+{
+    last_activity = xTaskGetTickCount();
+    xSemaphoreTake(state_lock, portMAX_DELAY);
+    if (settings_page) {
+        settings_item = (settings_item + direction + SETTINGS_COUNT) % SETTINGS_COUNT;
+        xSemaphoreGive(state_lock);
+        return;
+    }
+    bool increase = settings.reverse_direction ? direction < 0 : direction > 0;
+    int step = settings.volume_step;
+    volume_level += increase ? step : -step;
+    if (volume_level > 16) volume_level = 16;
+    if (volume_level < 0) volume_level = 0;
+    muted = false;
+    xSemaphoreGive(state_lock);
+    send_consumer(increase ? HID_CONSUMER_VOLUME_UP : HID_CONSUMER_VOLUME_DOWN, step);
 }
 
 static void encoder_task(void *unused)
@@ -131,21 +209,8 @@ static void encoder_task(void *unused)
         if (current != previous) {
             accumulator += transitions[(previous << 2) | current];
             previous = current;
-            uint16_t usage = 0;
-            xSemaphoreTake(state_lock, portMAX_DELAY);
-            if (accumulator >= 4) {
-                accumulator = 0;
-                if (volume_step > 0) volume_step--;
-                muted = false;
-                usage = HID_CONSUMER_VOLUME_DOWN;
-            } else if (accumulator <= -4) {
-                accumulator = 0;
-                if (volume_step < 16) volume_step++;
-                muted = false;
-                usage = HID_CONSUMER_VOLUME_UP;
-            }
-            xSemaphoreGive(state_lock);
-            if (usage) send_consumer(usage);
+            if (accumulator >= 4) { accumulator = 0; encoder_detent(1); }
+            else if (accumulator <= -4) { accumulator = 0; encoder_detent(-1); }
         }
 
         int key = gpio_get_level(ENCODER_KEY);
@@ -156,48 +221,101 @@ static void encoder_task(void *unused)
             stable_key = key;
             if (stable_key == 0) {
                 key_down = xTaskGetTickCount();
+                last_activity = key_down;
             } else {
                 TickType_t held = xTaskGetTickCount() - key_down;
-                if (held >= pdMS_TO_TICKS(3000)) {
-                    clear_bonds();
+                last_activity = xTaskGetTickCount();
+                if (held >= pdMS_TO_TICKS(1500)) {
+                    xSemaphoreTake(state_lock, portMAX_DELAY);
+                    settings_page = !settings_page;
+                    xSemaphoreGive(state_lock);
+                    save_settings();
+                } else if (settings_page) {
+                    xSemaphoreTake(state_lock, portMAX_DELAY);
+                    settings_press();
+                    xSemaphoreGive(state_lock);
                 } else {
                     xSemaphoreTake(state_lock, portMAX_DELAY);
                     muted = !muted;
                     xSemaphoreGive(state_lock);
-                    send_consumer(HID_CONSUMER_MUTE);
+                    send_consumer(HID_CONSUMER_MUTE, 1);
                 }
             }
         }
-        /* CONFIG_FREERTOS_HZ is 100, so pdMS_TO_TICKS(1) rounds to zero. */
         vTaskDelay(1);
+    }
+}
+
+static void draw_main_page(int level, bool is_muted, bool is_connected)
+{
+    char number[4];
+    snprintf(number, sizeof(number), "%d", level);
+    ssd1306_text(0, 0, is_connected ? "BLE:ON" : "BLE:PAIR", true);
+    if (is_muted) ssd1306_text(94, 0, "MUTE", true);
+    int number_width = (int)strlen(number) * 18;
+    ssd1306_text_scaled((128 - number_width) / 2, 13, number, 3);
+    ssd1306_rect(4, 43, 120, 12, false);
+    int width = is_muted ? 0 : level * 7;
+    if (width > 0) ssd1306_rect(7, 46, width, 6, true);
+    ssd1306_text(0, 57, pairing_reset_notice ? "PAIR RESET" : "HOLD:SET", true);
+}
+
+static void draw_settings_page(int selected)
+{
+    static const char *labels[] = {"BRIGHT", "SLEEP", "DIR", "STEP", "CLEAR"};
+    char value[12];
+    ssd1306_text(0, 0, "SETTINGS", true);
+    for (int i = 0; i < SETTINGS_COUNT; ++i) {
+        int y = 11 + i * 10;
+        if (i == selected) ssd1306_text(0, y, ">", true);
+        ssd1306_text(8, y, labels[i], true);
+        if (i == 0) snprintf(value, sizeof(value), "%d", settings.brightness + 1);
+        else if (i == 1) {
+            if (sleep_seconds[settings.sleep_option] == 0) snprintf(value, sizeof(value), "OFF");
+            else snprintf(value, sizeof(value), "%dS", sleep_seconds[settings.sleep_option]);
+        } else if (i == 2) snprintf(value, sizeof(value), "%s", settings.reverse_direction ? "REV" : "NORM");
+        else if (i == 3) snprintf(value, sizeof(value), "X%d", settings.volume_step);
+        else snprintf(value, sizeof(value), "PRESS");
+        ssd1306_text(86, y, value, true);
     }
 }
 
 static void display_task(void *unused)
 {
     (void)unused;
-    char text[24];
+    bool screen_on = true;
+    uint8_t applied_contrast = 255;
     while (true) {
-        int step;
-        bool is_muted;
+        int level, selected;
+        bool is_muted, is_settings;
+        uint8_t brightness, sleep_option;
         xSemaphoreTake(state_lock, portMAX_DELAY);
-        step = volume_step;
+        level = volume_level;
         is_muted = muted;
+        is_settings = settings_page;
+        selected = settings_item;
+        brightness = settings.brightness;
+        sleep_option = settings.sleep_option;
         xSemaphoreGive(state_lock);
 
-        ssd1306_clear();
-        ssd1306_text(0, 0, connected ? "BLE:CONNECTED" : "BLE:PAIRING", true);
-        snprintf(text, sizeof(text), "VOL:%d/16", step);
-        ssd1306_text(0, 17, text, true);
-        if (is_muted) ssd1306_text(88, 17, "MUTE", true);
-        ssd1306_rect(0, 30, 128, 12, false);
-        int width = is_muted ? 0 : step * 7;
-        if (width > 0) ssd1306_rect(3, 33, width, 6, true);
-        if (pairing_reset_notice) ssd1306_text(0, 50, "PAIR RESET", true);
-        else if (!connected) ssd1306_text(0, 50, "SELECT BLE", true);
-        else ssd1306_text(0, 50, "READY", true);
-        ESP_ERROR_CHECK_WITHOUT_ABORT(ssd1306_show());
-        vTaskDelay(pdMS_TO_TICKS(200));
+        TickType_t idle = xTaskGetTickCount() - last_activity;
+        bool should_sleep = !is_settings && sleep_seconds[sleep_option] > 0 &&
+                            idle >= pdMS_TO_TICKS((uint32_t)sleep_seconds[sleep_option] * 1000U);
+        if (should_sleep && screen_on) {
+            ssd1306_set_power(false);
+            screen_on = false;
+        } else if (!should_sleep) {
+            if (!screen_on) { ssd1306_set_power(true); screen_on = true; }
+            if (applied_contrast != contrast_values[brightness]) {
+                applied_contrast = contrast_values[brightness];
+                ssd1306_set_contrast(applied_contrast);
+            }
+            ssd1306_clear();
+            if (is_settings) draw_settings_page(selected);
+            else draw_main_page(level, is_muted, connected);
+            ESP_ERROR_CHECK_WITHOUT_ABORT(ssd1306_show());
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
@@ -209,6 +327,7 @@ void app_main(void)
         error = nvs_flash_init();
     }
     ESP_ERROR_CHECK(error);
+    load_settings();
 
     gpio_config_t inputs = {
         .pin_bit_mask = (1ULL << ENCODER_A) | (1ULL << ENCODER_B) | (1ULL << ENCODER_KEY),
@@ -219,8 +338,10 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(gpio_config(&inputs));
     ESP_ERROR_CHECK(ssd1306_init());
+    ESP_ERROR_CHECK(ssd1306_set_contrast(contrast_values[settings.brightness]));
     state_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(state_lock ? ESP_OK : ESP_ERR_NO_MEM);
+    last_activity = xTaskGetTickCount();
 
     ESP_ERROR_CHECK(esp_hid_gap_init(HIDD_BLE_MODE));
     ESP_ERROR_CHECK(esp_hid_ble_gap_adv_init(ESP_HID_APPEARANCE_GENERIC, hid_config.device_name));

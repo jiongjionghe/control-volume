@@ -50,6 +50,7 @@ static void glyph(char c, uint8_t out[5])
         case 'E': { uint8_t v[] = {0x7f,0x49,0x49,0x49,0x41}; memcpy(out,v,5); break; }
         case 'F': { uint8_t v[] = {0x7f,0x09,0x09,0x09,0x01}; memcpy(out,v,5); break; }
         case 'G': { uint8_t v[] = {0x3e,0x41,0x49,0x49,0x7a}; memcpy(out,v,5); break; }
+        case 'H': { uint8_t v[] = {0x7f,0x08,0x08,0x08,0x7f}; memcpy(out,v,5); break; }
         case 'I': { uint8_t v[] = {0x00,0x41,0x7f,0x41,0x00}; memcpy(out,v,5); break; }
         case 'L': { uint8_t v[] = {0x7f,0x40,0x40,0x40,0x40}; memcpy(out,v,5); break; }
         case 'M': { uint8_t v[] = {0x7f,0x02,0x0c,0x02,0x7f}; memcpy(out,v,5); break; }
@@ -65,6 +66,7 @@ static void glyph(char c, uint8_t out[5])
         case '%': { uint8_t v[] = {0x63,0x13,0x08,0x64,0x63}; memcpy(out,v,5); break; }
         case ':': { uint8_t v[] = {0x00,0x36,0x36,0x00,0x00}; memcpy(out,v,5); break; }
         case '-': { uint8_t v[] = {0x08,0x08,0x08,0x08,0x08}; memcpy(out,v,5); break; }
+        case '>': { uint8_t v[] = {0x00,0x41,0x22,0x14,0x08}; memcpy(out,v,5); break; }
         default: break;
     }
 }
@@ -107,11 +109,39 @@ void ssd1306_text(int x, int y, const char *text, bool on)
     }
 }
 
+void ssd1306_text_scaled(int x, int y, const char *text, int scale)
+{
+    if (scale < 1) scale = 1;
+    for (; *text; ++text, x += 6 * scale) {
+        uint8_t columns[5];
+        glyph(*text, columns);
+        for (int col = 0; col < 5; ++col) {
+            for (int row = 0; row < 7; ++row) {
+                if (!(columns[col] & (1U << row))) continue;
+                for (int dx = 0; dx < scale; ++dx)
+                    for (int dy = 0; dy < scale; ++dy)
+                        pixel(x + col * scale + dx, y + row * scale + dy, true);
+            }
+        }
+    }
+}
+
 void ssd1306_rect(int x, int y, int width, int height, bool fill)
 {
     for (int yy = y; yy < y + height; ++yy)
         for (int xx = x; xx < x + width; ++xx)
             if (fill || yy == y || yy == y + height - 1 || xx == x || xx == x + width - 1) pixel(xx, yy, true);
+}
+
+esp_err_t ssd1306_set_contrast(uint8_t contrast)
+{
+    ESP_RETURN_ON_ERROR(command(0x81), "oled", "contrast command");
+    return command(contrast);
+}
+
+esp_err_t ssd1306_set_power(bool on)
+{
+    return command(on ? 0xaf : 0xae);
 }
 
 esp_err_t ssd1306_show(void)
