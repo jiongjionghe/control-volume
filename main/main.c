@@ -42,10 +42,18 @@ typedef struct {
     uint8_t volume_step;
 } device_settings_t;
 
+typedef enum {
+    BLE_STATUS_WAITING,
+    BLE_STATUS_CONNECTED,
+    BLE_STATUS_RECONNECTING,
+} ble_status_t;
+
 static esp_hidd_dev_t *hid_device;
 static SemaphoreHandle_t state_lock;
 static volatile bool connected;
-static bool pairing_reset_notice;
+static volatile ble_status_t ble_status = BLE_STATUS_WAITING;
+static volatile bool pairing_clear_notice;
+static TickType_t pairing_clear_time;
 static bool settings_page;
 static int settings_item;
 static int volume_level = 8;
@@ -137,7 +145,9 @@ static void clear_bonds(void)
         }
     }
     connected = false;
-    pairing_reset_notice = true;
+    ble_status = BLE_STATUS_WAITING;
+    pairing_clear_notice = true;
+    pairing_clear_time = xTaskGetTickCount();
     esp_hid_ble_gap_adv_start();
 }
 
@@ -148,15 +158,20 @@ static void hid_event_callback(void *args, esp_event_base_t base, int32_t id, vo
     switch ((esp_hidd_event_t)id) {
         case ESP_HIDD_START_EVENT:
             ESP_LOGI(TAG, "BLE HID started");
+            ble_status = BLE_STATUS_WAITING;
             esp_hid_ble_gap_adv_start();
             break;
         case ESP_HIDD_CONNECT_EVENT:
             connected = event->connect.status == ESP_OK;
-            pairing_reset_notice = false;
+            if (connected) {
+                ble_status = BLE_STATUS_CONNECTED;
+                pairing_clear_notice = false;
+            }
             ESP_LOGI(TAG, "Host connected: %d", connected);
             break;
         case ESP_HIDD_DISCONNECT_EVENT:
             connected = false;
+            ble_status = pairing_clear_notice ? BLE_STATUS_WAITING : BLE_STATUS_RECONNECTING;
             ESP_LOGI(TAG, "Disconnected, advertising again");
             esp_hid_ble_gap_adv_start();
             break;
@@ -265,18 +280,23 @@ static void encoder_task(void *unused)
     }
 }
 
-static void draw_main_page(int level, bool is_muted, bool is_connected)
+static void draw_main_page(int level, bool is_muted, ble_status_t status, bool clear_notice)
 {
     char number[4];
     snprintf(number, sizeof(number), "%d", level);
-    ssd1306_text(0, 0, is_connected ? "BLE:ON" : "BLE:PAIR", true);
+    const char *status_text = clear_notice ? "BLE:CLEAR" :
+                              status == BLE_STATUS_CONNECTED ? "BLE:ON" :
+                              status == BLE_STATUS_RECONNECTING ? "BLE:RETRY" : "BLE:WAIT";
+    ssd1306_text(0, 0, status_text, true);
     if (is_muted) ssd1306_text(94, 0, "MUTE", true);
     int number_width = (int)strlen(number) * 18;
     ssd1306_text_scaled((128 - number_width) / 2, 13, number, 3);
     ssd1306_rect(4, 43, 120, 12, false);
     int width = is_muted ? 0 : level * 7;
     if (width > 0) ssd1306_rect(7, 46, width, 6, true);
-    ssd1306_text(0, 57, pairing_reset_notice ? "PAIR RESET" : "HOLD:SET", true);
+    ssd1306_text(0, 57, clear_notice ? "PAIR CLEARED" :
+                  status == BLE_STATUS_RECONNECTING ? "RECONNECTING" :
+                  status == BLE_STATUS_WAITING ? "SELECT BLE" : "HOLD:SET", true);
 }
 
 static void draw_settings_page(int selected)
@@ -306,7 +326,8 @@ static void display_task(void *unused)
     uint8_t applied_contrast = 255;
     while (true) {
         int level, selected;
-        bool is_muted, is_settings;
+        bool is_muted, is_settings, clear_notice;
+        ble_status_t status;
         uint8_t brightness, sleep_option;
         xSemaphoreTake(state_lock, portMAX_DELAY);
         level = volume_level;
@@ -316,6 +337,14 @@ static void display_task(void *unused)
         brightness = settings.brightness;
         sleep_option = settings.sleep_option;
         xSemaphoreGive(state_lock);
+
+        clear_notice = pairing_clear_notice;
+        if (clear_notice && xTaskGetTickCount() - pairing_clear_time >= pdMS_TO_TICKS(3000)) {
+            pairing_clear_notice = false;
+            ble_status = BLE_STATUS_WAITING;
+            clear_notice = false;
+        }
+        status = ble_status;
 
         TickType_t idle = xTaskGetTickCount() - last_activity;
         bool should_sleep = !is_settings && sleep_seconds[sleep_option] > 0 &&
@@ -331,7 +360,7 @@ static void display_task(void *unused)
             }
             ssd1306_clear();
             if (is_settings) draw_settings_page(selected);
-            else draw_main_page(level, is_muted, connected);
+            else draw_main_page(level, is_muted, status, clear_notice);
             ESP_ERROR_CHECK_WITHOUT_ABORT(ssd1306_show());
         }
         vTaskDelay(pdMS_TO_TICKS(100));
