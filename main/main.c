@@ -282,19 +282,28 @@ static void encoder_task(void *unused)
 
 static void draw_main_page(int level, bool is_muted, ble_status_t status, bool clear_notice)
 {
-    char number[4];
-    snprintf(number, sizeof(number), "%d", level);
+    char number[12];
+    int percent = (level * 100 + 8) / 16;
+    snprintf(number, sizeof(number), "%d", percent);
     const char *status_text = clear_notice ? "BLE:CLEAR" :
                               status == BLE_STATUS_CONNECTED ? "BLE:ON" :
                               status == BLE_STATUS_RECONNECTING ? "BLE:RETRY" : "BLE:WAIT";
-    ssd1306_text(0, 0, status_text, true);
-    if (is_muted) ssd1306_text(94, 0, "MUTE", true);
+    int badge_width = (int)strlen(status_text) * 6 + 5;
+    ssd1306_rect(0, 0, badge_width, 10, true);
+    ssd1306_text(3, 1, status_text, false);
+    if (is_muted) {
+        ssd1306_rect(94, 0, 34, 10, true);
+        ssd1306_text(99, 1, "MUTE", false);
+    }
     int number_width = (int)strlen(number) * 18;
-    ssd1306_text_scaled((128 - number_width) / 2, 13, number, 3);
-    ssd1306_rect(4, 43, 120, 12, false);
-    int width = is_muted ? 0 : level * 7;
-    if (width > 0) ssd1306_rect(7, 46, width, 6, true);
-    ssd1306_text(0, 57, clear_notice ? "PAIR CLEARED" :
+    int group_width = number_width + 10;
+    int number_x = (128 - group_width) / 2;
+    ssd1306_text_scaled(number_x, 13, number, 3);
+    ssd1306_text(number_x + number_width + 2, 27, "%", true);
+    ssd1306_rect(4, 39, 120, 12, false);
+    int width = is_muted ? 0 : (level * 116) / 16;
+    if (width > 0) ssd1306_rect(6, 41, width, 8, true);
+    ssd1306_text(0, 56, clear_notice ? "PAIR CLEARED" :
                   status == BLE_STATUS_RECONNECTING ? "RECONNECTING" :
                   status == BLE_STATUS_WAITING ? "SELECT BLE" : "HOLD:SET", true);
 }
@@ -303,11 +312,10 @@ static void draw_settings_page(int selected)
 {
     static const char *labels[] = {"BRIGHT", "SLEEP", "DIR", "STEP", "CLEAR"};
     char value[12];
-    ssd1306_text(0, 0, "SETTINGS", true);
+    ssd1306_rect(0, 0, 128, 9, true);
+    ssd1306_text(39, 1, "SETTINGS", false);
     for (int i = 0; i < SETTINGS_COUNT; ++i) {
         int y = 11 + i * 10;
-        if (i == selected) ssd1306_text(0, y, ">", true);
-        ssd1306_text(8, y, labels[i], true);
         if (i == 0) snprintf(value, sizeof(value), "%d", settings.brightness + 1);
         else if (i == 1) {
             if (sleep_seconds[settings.sleep_option] == 0) snprintf(value, sizeof(value), "OFF");
@@ -315,7 +323,10 @@ static void draw_settings_page(int selected)
         } else if (i == 2) snprintf(value, sizeof(value), "%s", settings.reverse_direction ? "REV" : "NORM");
         else if (i == 3) snprintf(value, sizeof(value), "X%d", settings.volume_step);
         else snprintf(value, sizeof(value), "PRESS");
-        ssd1306_text(86, y, value, true);
+        bool selected_row = i == selected;
+        if (selected_row) ssd1306_rect(1, y - 1, 126, 9, true);
+        ssd1306_text(5, y, labels[i], !selected_row);
+        ssd1306_text(88, y, value, !selected_row);
     }
 }
 
